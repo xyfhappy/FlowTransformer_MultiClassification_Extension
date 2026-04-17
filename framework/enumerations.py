@@ -30,3 +30,9 @@ class EvaluationDatasetSampling(Enum):
     """
     Define a column that contains a flag indicating if this row is part of the evaluation set
     """
+
+    StratifiedByClass = 3
+    """
+    Sample evaluation rows separately for each class according to evaluation_percent.
+    This helps ensure minority classes appear in the evaluation set.
+    """

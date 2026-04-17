@@ -27,6 +27,18 @@ except ImportError:
 
 from keras import Input, Model
 from keras.layers import Dense, Dropout
+import re
+
+
+_KERAS_NAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _to_keras_name(raw: str) -> str:
+    s = str(raw)
+    s = s.replace("/", "_")
+    s = _KERAS_NAME_SAFE_RE.sub("_", s)
+    s = s.strip("_")
+    return s or "feature"
 
 class FlowTransformer:
     retain_inmem_cache = False
@@ -67,14 +79,16 @@ class FlowTransformer:
 
         m_inputs = []
         for numeric_feature in self.model_input_spec.numeric_feature_names:
-            m_input = Input((self.parameters.window_size, 1), name=f"{prefix}input_{numeric_feature}", dtype="float32")
+            safe_name = _to_keras_name(numeric_feature)
+            m_input = Input((self.parameters.window_size, 1), name=f"{prefix}input_{safe_name}", dtype="float32")
             m_inputs.append(m_input)
 
         for categorical_feature_name, categorical_feature_levels in \
             zip(self.model_input_spec.categorical_feature_names, self.model_input_spec.levels_per_categorical_feature):
+            safe_name = _to_keras_name(categorical_feature_name)
             m_input = Input(
                 (self.parameters.window_size, 1 if self.model_input_spec.categorical_format == CategoricalFormat.Integers else categorical_feature_levels),
-                name=f"{prefix}input_{categorical_feature_name}",
+                name=f"{prefix}input_{safe_name}",
                 dtype="int32" if self.model_input_spec.categorical_format == CategoricalFormat.Integers else "float32"
             )
             m_inputs.append(m_input)
@@ -106,6 +120,7 @@ class FlowTransformer:
                      cache_folder:Optional[str]=None,
                      n_rows:int=0,
                      evaluation_percent:float=0.2,
+                     evaluation_dataset_sampling: EvaluationDatasetSampling = EvaluationDatasetSampling.LastRows,
                      numerical_filter=1_000_000_000) -> Tuple[pd.DataFrame, ModelInputSpecification]:
 
         cache_file_path = None
@@ -122,6 +137,7 @@ class FlowTransformer:
 
         local_key = get_identifier({
             "evaluation_percent": evaluation_percent,
+            "evaluation_dataset_sampling": str(evaluation_dataset_sampling),
             "numerical_filter": numerical_filter,
             "categorical_method": str(self.input_encoding.required_input_format),
             "n_rows": n_rows,
@@ -168,11 +184,53 @@ class FlowTransformer:
         if 0 < n_rows < len(dataset):
             dataset = dataset.iloc[:n_rows]
 
-        training_mask = np.ones(len(dataset),  dtype=bool)
-        eval_n = int(len(dataset) * evaluation_percent)
+        n_total = len(dataset)
+        training_mask = np.ones(n_total, dtype=bool)
+        eval_n = int(n_total * evaluation_percent)
 
-        # We only support the EvaluationDatasetSampling.LastRows option for now
-        training_mask[-eval_n:] = False
+        if eval_n <= 0:
+            pass
+        elif evaluation_dataset_sampling == EvaluationDatasetSampling.LastRows:
+            training_mask[-eval_n:] = False
+        elif evaluation_dataset_sampling == EvaluationDatasetSampling.RandomRows:
+            eval_indices = self.rs.choice(np.arange(n_total), size=eval_n, replace=False)
+            training_mask[eval_indices] = False
+        elif evaluation_dataset_sampling == EvaluationDatasetSampling.FilterColumn:
+            if specification.test_column is None:
+                raise ValueError(
+                    "EvaluationDatasetSampling.FilterColumn requires specification.test_column to be set."
+                )
+            if specification.test_column not in dataset.columns:
+                raise ValueError(
+                    f"test_column '{specification.test_column}' not found in dataset columns."
+                )
+            raw = dataset[specification.test_column]
+            eval_mask = raw.astype(str).str.lower().isin(["1", "true", "t", "yes", "y", "test", "eval"])
+            eval_mask = eval_mask | (pd.to_numeric(raw, errors="coerce").fillna(0) != 0)
+            training_mask[eval_mask.values] = False
+        elif evaluation_dataset_sampling == EvaluationDatasetSampling.StratifiedByClass:
+            y = dataset[specification.class_column].astype(str)
+            eval_indices_all: List[int] = []
+            for cls, idxs in y.groupby(y).groups.items():
+                idxs_arr = np.fromiter(idxs, dtype=int)
+                n_cls = len(idxs_arr)
+                n_take = int(n_cls * evaluation_percent)
+                if n_take <= 0 and n_cls > 0 and evaluation_percent > 0:
+                    n_take = 1
+                n_take = min(n_take, n_cls)
+                if n_take <= 0:
+                    continue
+                chosen = self.rs.choice(idxs_arr, size=n_take, replace=False)
+                eval_indices_all.extend(chosen.tolist())
+            if len(eval_indices_all) == 0:
+                warnings.warn(
+                    "StratifiedByClass produced an empty eval set; "
+                    "check evaluation_percent and class distribution."
+                )
+            else:
+                training_mask[np.array(eval_indices_all, dtype=int)] = False
+        else:
+            raise ValueError(f"Unsupported evaluation_dataset_sampling: {evaluation_dataset_sampling}")
 
         numerical_columns = set(specification.include_fields).difference(specification.categorical_fields)
         categorical_columns = specification.categorical_fields
@@ -264,6 +322,7 @@ class FlowTransformer:
                      cache_path:Optional[str]=None,
                      n_rows:int=0,
                      evaluation_percent:float=0.2,
+                     evaluation_dataset_sampling: EvaluationDatasetSampling = EvaluationDatasetSampling.LastRows,
                      numerical_filter=1_000_000_000) -> pd.DataFrame:
         """
         Load a dataset and prepare it for training
@@ -281,7 +340,16 @@ class FlowTransformer:
             os.mkdir(cache_path)
 
         self.dataset_specification = specification
-        df, model_input_spec = self._load_preprocessed_dataset(dataset_name, dataset, specification, cache_path, n_rows, evaluation_percent, numerical_filter)
+        df, model_input_spec = self._load_preprocessed_dataset(
+            dataset_name,
+            dataset,
+            specification,
+            cache_path,
+            n_rows,
+            evaluation_percent,
+            evaluation_dataset_sampling,
+            numerical_filter,
+        )
 
         training_mask = df["__training"].values
         del df["__training"]
